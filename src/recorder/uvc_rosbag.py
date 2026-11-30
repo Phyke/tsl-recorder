@@ -63,6 +63,14 @@ class UvcRos2Bag:
         except queue.Full:
             self.dropped += 1
 
+    # Discard take: removes the JPEG frames that wait for the .db3 write, so the stop does not wait for them.
+    def discard_queued(self) -> None:
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                return
+
     def stop(self) -> Path | None:
         # The queue takes frames before the writer thread starts. A writer thread that never started (a failed Record
         # start) or that stopped has nothing to drain, so Stop does not wait for it.

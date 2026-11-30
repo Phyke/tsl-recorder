@@ -6,19 +6,14 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLineEdit, QMessageBox, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QVBoxLayout, QWidget
 
 logger = logging.getLogger("poc1.app.cards")
 
 from recorder.config import settings  # noqa: E402
 from recorder.devices import StreamMode, pick_auto_camera_for_slot  # noqa: E402
-from recorder.preview_draw import (  # noqa: E402
-    barcode_rows_on_tile,
-    bgr_to_rgb_fill,
-    hud_lines_for_source,
-    overlay_hud,
-    preview_settings_for,
-)
+from recorder.preview_draw import bgr_to_rgb_fit, camera_values  # noqa: E402
+from recorder.record_tile import CAMERA_NAMES  # noqa: E402
 from recorder.session import CameraSlot  # noqa: E402
 from recorder.theme import (  # noqa: E402
     ACCENT,
@@ -65,6 +60,7 @@ class CameraCard(QFrame):
         self._cam_by_label: dict[str, str] = {}
         self._mode_by_label: dict[str, StreamMode] = {}
         self._drawn_frame: np.ndarray | None = None
+        self._drawn_size: tuple[int, int] = (0, 0)
 
         column = QVBoxLayout(self)
         column.setContentsMargins(1, 1, 1, 1)
@@ -120,7 +116,7 @@ class CameraCard(QFrame):
         grid.addWidget(self.arm_check, 2, 2, 1, 2, Qt.AlignmentFlag.AlignLeft)
 
         # Written on Record only (never on Start preview). New SDKs save .db3.
-        self.bag_check = QCheckBox("Also save bag with MP4 (RealSense: Intel .db3/.bag · Elgato: ROS2 *_color)", form)
+        self.bag_check = QCheckBox("Also save bag with MP4 (RealSense: Intel .db3/.bag, Elgato: ROS2 *_color)", form)
         self.bag_check.setFont(font(("Segoe UI Semibold", 9)))
         style_check_box(self.bag_check)
         self.bag_check.setChecked(bool(slot.record_bag))
@@ -132,12 +128,31 @@ class CameraCard(QFrame):
         shell_row = QHBoxLayout(shell_box)
         shell_row.setContentsMargins(14, 0, 14, 8)
         self.preview_shell, shell_layout = frame(shell_box, "#0b1220", border=True)
-        self.preview_shell.setFixedHeight(260)
+        # The preview takes the free height of the card (260 px or more), so a larger window gives a larger preview.
+        self.preview_shell.setMinimumHeight(260)
         shell_row.addWidget(self.preview_shell)
-        column.addWidget(shell_box)
+        column.addWidget(shell_box, 1)
         self.preview = image_label(self.preview_shell, "Start preview to see live video")
         shell_layout.setContentsMargins(1, 1, 1, 1)
         shell_layout.addWidget(self.preview)
+
+        # The camera values that the HUD drew on the preview before: 4 rows of 2 name and value pairs, under the video.
+        values_box = QWidget(self)
+        values_grid = QGridLayout(values_box)
+        values_grid.setContentsMargins(14, 0, 14, 4)
+        values_grid.setHorizontalSpacing(12)
+        values_grid.setVerticalSpacing(2)
+        self._camera_values: list[QLabel] = []
+        rows = len(CAMERA_NAMES) // 2
+        for index, name in enumerate(CAMERA_NAMES):
+            row, col = index % rows, 2 * (index // rows)
+            values_grid.addWidget(label(values_box, name, fg=MUTED, font_spec=("Segoe UI", 8)), row, col)
+            value = label(values_box, "—", fg=INK, font_spec=("Segoe UI", 8))
+            values_grid.addWidget(value, row, col + 1)
+            self._camera_values.append(value)
+        values_grid.setColumnStretch(1, 1)
+        values_grid.setColumnStretch(3, 1)
+        column.addWidget(values_box)
 
         actions, actions_row = frame(self, PANEL, padx=14, pady=8, kind="h")
         column.addWidget(actions)
@@ -147,7 +162,7 @@ class CameraCard(QFrame):
         self.stop_btn = button(actions, "Stop preview", self.stop_preview, color="#475569")
         actions_row.addWidget(self.stop_btn)
         self.status_label = label(
-            actions, slot.status, fg=MUTED, font_spec=("Segoe UI", 9), align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            actions, "", fg=MUTED, font_spec=("Segoe UI", 9), align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
         actions_row.addSpacing(6)
         actions_row.addWidget(self.status_label, 1)
@@ -352,25 +367,24 @@ class CameraCard(QFrame):
         self.badge.setText(text)
         set_label_colors(self.badge, fg, bg, padx=8, pady=2)
 
-    # full: the tick at each settings.ui_tick_ms. It updates the status and draws the preview again with a new HUD.
-    # Between the full ticks, the preview is drawn only for a new frame.
+    # full: the tick at each settings.ui_tick_ms. It updates the status and the camera values. The preview is drawn only
+    # for a new frame or a new preview size, because no HUD is drawn on it.
     def tick(self, *, full: bool = True) -> None:
         slot = self.session.slots[self.slot_id]
         src = slot.pipeline.source if slot.pipeline else None
         if full:
-            status = slot.status
+            # The line under the preview shows only a problem: an error of the camera slot, or an Elgato that delivers
+            # less than 85 % of its high rate. The Device and Configuration fields, the badge and the HUD show the rest.
+            status = slot.status if slot.status.startswith(("error:", "stop error:")) else ""
             if src is not None and getattr(src, "device_tag", "") == "elgato":
                 measured = float(getattr(src, "actual_fps", 0) or 0)
                 wanted = int(
                     getattr(src, "requested_fps", 0) or getattr(src, "target_fps", 0) or 0
                 )
                 stamp = int(getattr(src, "target_fps", 0) or 0)
-                if measured > 1:
-                    status = f"{status} | delivery ~{measured:.0f}fps"
-                    if wanted >= settings.high_rate_fps and measured < wanted * 0.85:
-                        status += (
-                            f" ({capture_not_120_status(wanted, measured, stamp)})"
-                        )
+                if measured > 1 and wanted >= settings.high_rate_fps and measured < wanted * 0.85:
+                    warning = capture_not_120_status(wanted, measured, stamp)
+                    status = f"{status.rstrip('.')}. {warning}" if status else warning
             try:
                 self.status_label.setText(status)
                 if slot.pipeline and slot.pipeline.camera_handler.is_recording:
@@ -379,37 +393,40 @@ class CameraCard(QFrame):
                     self._set_badge("Live", ACCENT, ACCENT_SOFT)
                 else:
                     self._set_badge("Idle", INK, "#e2e8f0")
+                self._show_camera_values(slot, src)
             except RuntimeError:
                 return
 
         frame_bgr = slot.get_preview_frame()
         if frame_bgr is None:
             return
-        if not full and frame_bgr is self._drawn_frame:
+        tw = max(self.preview.width(), 1)
+        th = max(self.preview.height(), 1)
+        # A text on the preview (show_text) clears the picture, so the same frame is drawn again after it.
+        if frame_bgr is self._drawn_frame and (tw, th) == self._drawn_size and not self.preview.pixmap().isNull():
             return
         self._drawn_frame = frame_bgr
-        tw =max(self.preview_shell.width() - 4, 280)
-        th = max(self.preview_shell.height() - 4, 160)
+        self._drawn_size = (tw, th)
         depth = slot.get_depth_preview_frame()
         try:
             if depth is not None and getattr(src, "device_tag", "") == "realsense":
-                half = max(tw // 2, 80)
-                left = bgr_to_rgb_fill(frame_bgr, half, th)
-                right = bgr_to_rgb_fill(depth, max(tw - half, 80), th)
+                half = max(tw // 2, 1)
+                left = bgr_to_rgb_fit(frame_bgr, half, th)
+                right = bgr_to_rgb_fit(depth, max(tw - half, 1), th)
                 if left.shape[0] != right.shape[0] or left.ndim != right.ndim:
-                    rgb = bgr_to_rgb_fill(frame_bgr, tw, th)
+                    rgb = bgr_to_rgb_fit(frame_bgr, tw, th)
                 else:
                     rgb = np.concatenate([left, right], axis=1)
             else:
-                rgb = bgr_to_rgb_fill(frame_bgr, tw, th)
+                rgb = bgr_to_rgb_fit(frame_bgr, tw, th)
         except Exception:
             logger.exception("preview draw failed for slot %d", self.slot_id)
             return
-        if src is not None:
-            try:
-                prefs = preview_settings_for(slot.camera)
-                top = barcode_rows_on_tile(frame_bgr, prefs.scale_percent, tw, th)
-                rgb = overlay_hud(rgb, hud_lines_for_source(slot, src), prefs, top)
-            except Exception:
-                logger.exception("HUD overlay failed for slot %d", self.slot_id)
         show_rgb(self.preview, rgb)
+
+    def _show_camera_values(self, slot: CameraSlot, src: object) -> None:
+        values = camera_values(slot, src) if src is not None else None
+        texts = [value for _name, value in values] if values else ["—"] * len(CAMERA_NAMES)
+        for widget, text in zip(self._camera_values, texts, strict=False):
+            if widget.text() != text:
+                widget.setText(text)

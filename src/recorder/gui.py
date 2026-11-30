@@ -8,6 +8,7 @@ Launch:
 
 import argparse
 import contextlib
+import html
 import json
 import logging
 import math
@@ -20,8 +21,8 @@ from pathlib import Path
 
 import numpy as np
 from pydantic import ValidationError
-from PySide6.QtCore import QEvent, QLocale, QObject, Qt, QTimer, QUrl
-from PySide6.QtGui import QCloseEvent, QDesktopServices, QWheelEvent
+from PySide6.QtCore import QEvent, QLocale, QObject, QRegularExpression, Qt, QTimer, QUrl
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QRegularExpressionValidator, QWheelEvent
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -34,9 +35,9 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
-    QProgressBar,
     QScrollArea,
     QStackedWidget,
+    QTabBar,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -54,8 +55,10 @@ from recorder.devices import (
     too_many_1080p120,
 )
 from recorder.library import LibraryPage
-from recorder.preview_draw import barcode_rows_on_tile, bgr_to_rgb_fill, hud_lines_for_source, overlay_hud, preview_settings_for
+from recorder.pipeline import DROP_KEYS
+from recorder.preview_draw import bgr_to_rgb_fit, camera_values
 from recorder.quiet import configure_app_logging, silence_opencv
+from recorder.record_tile import LAST_TAKE_NAMES, QUEUE_NAMES, RecordTile
 from recorder.review import show_review_prompt
 from recorder.session import CameraSlot, MultiCamSession
 from recorder.theme import (
@@ -76,11 +79,9 @@ from recorder.theme import (
     font,
     font_size,
     frame,
-    image_label,
     label,
     set_font_size,
     set_label_colors,
-    show_rgb,
     show_text,
     text_size,
 )
@@ -104,8 +105,9 @@ _PAGE_FIELDS = {
     "Recording": ("recording_realsense", "recording_elgato", "recording_other"),
 }
 
-# The badge of each record phase on the Record tab (Pipeline.record_status): the text, the text color, the background.
-# Gray: no recording possible. Green: ready or saved. Red: recording. Amber: a start or a stop in progress.
+# The badge in the header of a Record tile: the camera now (Pipeline.record_status), as the text, the text color, the
+# background. Gray: no recording possible. Green: ready, also after a save or a Discard. Red: recording. Amber: a start or a
+# stop in progress.
 _RECORD_BADGES = {
     "preview_off": ("Preview off", "#334155", "#e2e8f0"),
     "not_armed": ("Not armed", "#334155", "#e2e8f0"),
@@ -117,13 +119,24 @@ _RECORD_BADGES = {
     "finishing_db3": ("Finishing .db3", "#ffffff", "#d97706"),
     "saving": ("Saving", "#ffffff", "#d97706"),
     "fixing_fps": ("Fixing fps", "#ffffff", "#d97706"),
-    "saved": ("Saved", "#ffffff", "#16a34a"),
-    "saved_dropped": ("Saved with drops", "#ffffff", "#ea580c"),
     "failed": ("Failed", "#ffffff", "#7f1d1d"),
 }
 
-# The grid row of each queue line on a Record tile (Pipeline.record_queues), in the order of the frames.
-_QUEUE_ROWS = ("Real-time buffer", "ffmpeg queue", "MP4 queue", ".db3 queue", "Recorder queue")
+# The phases that end a take, and the result badge of each in the Last take group of a Record tile.
+_TAKE_RESULTS = {
+    "saved": ("Saved", "#ffffff", "#16a34a"),
+    "saved_dropped": ("Saved with drops", "#ffffff", "#ea580c"),
+    "failed": ("Failed", "#ffffff", "#7f1d1d"),
+    "discarded": ("Discarded", "#334155", "#e2e8f0"),
+}
+
+# The status bar text after Start preview: the previews that show video, of the previews that opened.
+def _preview_count_text(live: int, opened: int) -> str:
+    text = f"{live} preview(s) showing video"
+    if opened > live:
+        text += f" ({opened - live} opened but no frames yet — wait or restart preview)"
+    return f"{text}.\nOpen Record when ready."
+
 
 # The largest frame of each camera type (list_realsense_modes and list_uvc_modes), for the RAM note of the MP4 queue.
 _LARGEST_FRAMES = {"recording_realsense": (1280, 720), "recording_elgato": (1920, 1080), "recording_other": (1920, 1080)}
@@ -187,16 +200,28 @@ class UnifiedApp:
         self._stopping = False
         self.last_reports: dict[str, dict] = {}
         self._closing = False
-        self._record_tiles: list[QLabel] = []
-        # The frame that each Record tile shows now, and the count of UI ticks.
-        self._record_tile_frames: list[np.ndarray | None] = []
-        # Each Record tile: the badge, the detail text, the queue grid, and the line of each queue (name, bar, count).
-        self._record_status_rows: list[tuple[QLabel, QLabel, QGridLayout, dict[str, tuple[QLabel, QProgressBar, QLabel]]]] = []
+        self._record_tiles: list[RecordTile] = []
+        # The frame that each Record tile shows now and the video size it was drawn for, and the count of UI ticks.
+        self._record_tile_frames: list[tuple[np.ndarray, tuple[int, int]] | None] = []
         self._tick_count = 0
+        # The start of the file names of each camera of the running take (slot id -> "12-m"), set when Record starts.
+        self._take_names: dict[int, str] = {}
+        # The last take of each camera, for the Last take group: slot id -> (take name, result phase, report, the codec
+        # that the Recording settings asked for).
+        self._last_takes: dict[int, tuple[str, str, dict, str]] = {}
+        # The message line of the Record tab: the status text (set_status), and the Record check text with its color.
+        self._record_status_text = "Start on Setup: refresh cameras, start previews, then Record."
+        self._record_tip: tuple[str, str] = ("", MUTED)
         # Settings > Recording: the changes that wait for Apply, (settings key, field) -> the new value.
         self._recording_pending: dict[tuple[str, str], object] = {}
         # The start of the running take (time.monotonic), for the take length on the Record tab. None when no take runs.
         self._record_t0: float | None = None
+        # The sentence number before the +1 of the last successful save, so Discard take can set it back. None: no +1.
+        self._sentence_advanced_from: int | None = None
+        # The preview count message that waits for more previews to show video (see _refresh_preview_note), or None.
+        self._preview_note: str | None = None
+        # The tab that the status bar message is for (set_status), or None for a message of the whole app.
+        self._status_tab: QWidget | None = None
 
         root.setWindowTitle(f"POC1 Recorder — {BUILD_ID}")
         root.resize(1240, 860)
@@ -229,23 +254,29 @@ class UnifiedApp:
 
     # ── chrome ───────────────────────────────────────────────────────────
 
+    # One header line: the app name, the tabs, the camera count, and the build id. The tabs of the notebook are in the
+    # header (tab_bar), so the notebook hides its own tab bar.
     def _build_chrome(self) -> None:
-        header, row = frame(None, PANEL, border=True, padx=20, pady=14, kind="h")
+        header, row = frame(None, PANEL, border=True, padx=16, kind="h")
         self._shell.addWidget(header)
-        row.addWidget(label(header, "POC1 Recorder", fg=INK, font_spec=("Segoe UI Semibold", 18)))
-        row.addSpacing(8)
-        row.addWidget(label(header, f"  {BUILD_ID}", fg=MUTED, font_spec=("Segoe UI", 9)))
-        row.addSpacing(16)
-        row.addWidget(label(header, "Cameras  ·  Record  ·  Library", fg=MUTED, font_spec=("Segoe UI", 10)))
+        row.setSpacing(16)
+        row.addWidget(label(header, "POC1 Recorder", fg=INK, font_spec=("Segoe UI Semibold", 9)))
+        self.tab_bar = QTabBar(header)
+        self.tab_bar.setObjectName("headerTabs")
+        self.tab_bar.setDrawBase(False)
+        self.tab_bar.setExpanding(False)
+        row.addWidget(self.tab_bar, 0, Qt.AlignmentFlag.AlignBottom)
         row.addStretch(1)
         self.count_label = label(
-            header, "", fg=ACCENT, bg=ACCENT_SOFT, font_spec=("Segoe UI Semibold", 9), padx=10, pady=4
+            header, "", fg=ACCENT, bg=ACCENT_SOFT, font_spec=("Segoe UI Semibold", 6), padx=10, pady=4
         )
-        # pack(side="right") with no fill: the badge keeps its own height, in the middle of the header.
+        # The badge keeps its own height, in the middle of the header.
         row.addWidget(self.count_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(label(header, BUILD_ID, fg=MUTED, font_spec=("Segoe UI", 6)))
 
         self.notebook = QTabWidget()
-        self._shell.addWidget(_margin(self.notebook, 12, 10, 12, 10), 1)
+        self.notebook.tabBar().hide()
+        self._shell.addWidget(_margin(self.notebook, 12, 8, 12, 8), 1)
 
         self.status_bar, status_layout = frame(None, SURFACE, padx=16, pady=8)
         self.status_label = label(
@@ -266,11 +297,15 @@ class UnifiedApp:
         for page in (self.setup_page, self.record_page, self.library_page, self.settings_page, self.help_page):
             page.setObjectName("page")
             page.setStyleSheet(f"QWidget#page {{ background: {BG}; }}")
-        self.notebook.addTab(self.setup_page, "  Setup  ")
-        self.notebook.addTab(self.record_page, "  Record  ")
-        self.notebook.addTab(self.library_page, "  Library  ")
-        self.notebook.addTab(self.settings_page, "  Settings  ")
-        self.notebook.addTab(self.help_page, "  How to use  ")
+        for page, name in (
+            (self.setup_page, "Setup"),
+            (self.record_page, "Record"),
+            (self.library_page, "Library"),
+            (self.settings_page, "Settings"),
+            (self.help_page, "How to use"),
+        ):
+            self.notebook.addTab(page, name)
+            self.tab_bar.addTab(name)
 
         self._build_setup()
         self._build_record()
@@ -281,6 +316,8 @@ class UnifiedApp:
         self._build_settings()
         self._build_help()
         self.notebook.currentChanged.connect(lambda _index: self._on_tab())
+        self.tab_bar.currentChanged.connect(self.notebook.setCurrentIndex)
+        self.notebook.currentChanged.connect(self.tab_bar.setCurrentIndex)
 
     # The How to use tab: the texts that were on the Setup tab (the steps bar, the Advanced box), on the Record tab
     # (the multi-camera rules), and in each camera card (the bag note). One sentence on each line.
@@ -308,9 +345,15 @@ class UnifiedApp:
                 "Also save bag with MP4",
                 (
                     "On Record only.",
-                    "RealSense: Intel SDK .db3/.bag (USB3, close Viewer).",
+                    "RealSense: Intel SDK .db3/.bag (USB3).",
                     "Elgato: ROS2 color folder *_color (not Intel .bag).",
-                    "For true 120fps set mirrorless HDMI to 1080p120.",
+                ),
+            ),
+            (
+                "Library",
+                (
+                    "Select MP4 → Play.",
+                    "Select RealSense .db3/.bag → Export to MP4 → Play.",
                 ),
             ),
             (
@@ -319,7 +362,6 @@ class UnifiedApp:
                     "MP4 + optional RealSense .db3/.bag stay in the save folder.",
                     "JSON reports and sysmon CSV go in a meta/ subfolder.",
                     "Close RealSense Viewer before Record so Elgato is not locked.",
-                    "Library can export bags to MP4.",
                 ),
             ),
         )
@@ -488,8 +530,6 @@ class UnifiedApp:
                 [(f"x{percent / 100:g}", percent) for percent in PreviewSettings.scale_choices],
                 "The preview copy, as a part of the camera frame size.",
             ),
-            ("HUD font size", "font_px", [(f"{px} px", px) for px in PreviewSettings.font_px_choices], "The height of one HUD text line."),
-            ("HUD color", "color", [(color.capitalize(), color) for color in PreviewSettings.hud_colors], "The color of the HUD text."),
         )
         rows = []
         for text, field, choices, note in fields:
@@ -681,7 +721,7 @@ class UnifiedApp:
                 f"{self._recording_value(key, field) * width * height * 3 / 1e9:.1f}"
                 for key, (width, height) in _LARGEST_FRAMES.items()
             ]
-            note.setText(f"A full queue uses {' · '.join(sizes)} GB of RAM (BGR, largest mode).\nNext Start preview.")
+            note.setText(f"A full queue uses {', '.join(sizes)} GB of RAM (BGR, largest mode).\nNext Start preview.")
 
     def _set_station(self, station: str) -> None:
         self.session.station = station
@@ -749,64 +789,128 @@ class UnifiedApp:
         self.cards_grid = QGridLayout(self.cards_frame)
         self.cards_grid.setContentsMargins(0, 0, 0, 0)
         self.cards_grid.setSpacing(12)
-        holder_layout.addWidget(self.cards_frame)
-        holder_layout.addStretch(1)
+        # The cards take the free height of the page (no empty space under them), so the previews grow with the window.
+        holder_layout.addWidget(self.cards_frame, 1)
         self.scroll.setWidget(holder)
         page.addWidget(_margin(self.scroll, 4, 8, 4, 8), 1)
 
     def _build_record(self) -> None:
         page = QVBoxLayout(self.record_page)
         page.setContentsMargins(0, 0, 0, 0)
-        page.setSpacing(0)
+        page.setSpacing(8)
 
-        actions, actions_row = frame(None, BG, padx=8, pady=12, kind="h")
+        # The top row: the topic (the name of the save folder), the sentence number of the next take (a plain number, or
+        # empty) with − and +, the take length, and the Record, Stop and Discard take buttons.
+        actions, actions_row = frame(None, BG, kind="h")
         page.addWidget(actions)
+        actions_row.setSpacing(12)
+        topic_box, topic_row = frame(actions, "#dbeafe", padx=14, pady=2, kind="h")
+        topic_box.setStyleSheet(f"QFrame#{topic_box.objectName()} {{ background: #dbeafe; border: 1px solid #93c5fd; }}")
+        topic_row.setSpacing(10)
+        topic_row.addWidget(label(topic_box, "Topic", fg="#1e3a8a", font_spec=("Segoe UI Semibold", 7)))
+        self.topic_label = label(topic_box, "", fg=INK, font_spec=("Segoe UI Semibold", 10))
+        topic_row.addWidget(self.topic_label)
+        actions_row.addWidget(topic_box)
+        sentence_row = QHBoxLayout()
+        sentence_row.setSpacing(6)
+        sentence_row.setContentsMargins(8, 0, 8, 0)
+        actions_row.addLayout(sentence_row)
+        sentence_row.addWidget(label(actions, "Sentence", font_spec=("Segoe UI Semibold", 8)))
+        self.sentence_entry = QLineEdit("" if settings.sentence_number is None else str(settings.sentence_number), actions)
+        self.sentence_entry.setFont(font(("Segoe UI Semibold", 10)))
+        self.sentence_entry.setValidator(QRegularExpressionValidator(QRegularExpression(r"0|[1-9][0-9]{0,5}"), self.sentence_entry))
+        text_size(self.sentence_entry, chars=6, pad=12)
+        self.sentence_entry.textChanged.connect(self._sentence_changed)
+        sentence_row.addWidget(self.sentence_entry)
+        self.sentence_minus_btn = button(actions, "−", partial(self._step_sentence, -1), color="#475569", padx=12)
+        sentence_row.addWidget(self.sentence_minus_btn)
+        self.sentence_plus_btn = button(actions, "+", partial(self._step_sentence, 1), color="#475569", padx=12)
+        sentence_row.addWidget(self.sentence_plus_btn)
+        # The take length: it counts while Record runs, and it keeps the last value after Stop.
+        self.record_time_label = label(actions, "", fg=RED, font_spec=("Segoe UI Semibold", 12))
+        actions_row.addWidget(self.record_time_label)
         self.record_btn = button(
             actions,
             "●  Record",
             self.start_recording,
             color=RED,
-            font=("Segoe UI Semibold", 12),
-            padx=28,
-            pady=12,
+            font=("Segoe UI Semibold", 9),
+            padx=26,
+            pady=8,
         )
         actions_row.addWidget(self.record_btn)
-        actions_row.addSpacing(10)
         self.stop_record_btn = button(
             actions,
             "■  Stop",
             self.stop_recording,
             color=GREEN,
-            font=("Segoe UI Semibold", 12),
-            padx=28,
-            pady=12,
+            font=("Segoe UI Semibold", 9),
+            padx=26,
+            pady=8,
             state="disabled",
         )
         actions_row.addWidget(self.stop_record_btn)
-        # The take length: it counts while Record runs, and it keeps the last value after Stop.
-        actions_row.addSpacing(16)
-        self.record_time_label = label(actions, "", fg=RED, font_spec=("Segoe UI Semibold", 14))
-        actions_row.addWidget(self.record_time_label)
-        # The Record check text (refresh_record_gate), in the space between Stop and Last report. Each issue has its own
-        # line, and a long line wraps.
-        actions_row.addSpacing(16)
-        self.record_tip_label = label(actions, "", fg=MUTED, font_spec=("Segoe UI", 9), wrap=True)
-        actions_row.addWidget(self.record_tip_label, 1)
-        actions_row.addSpacing(16)
-        actions_row.addWidget(button(actions, "Last report", self.show_report, color="#475569"))
-        actions_row.addSpacing(6)
-        actions_row.addWidget(button(actions, "Open save folder", self.open_output_folder, color="#475569"))
+        # Discard take: on during Record, and after a save until the next Record (see discard_take).
+        self.discard_btn = button(
+            actions,
+            "✕  Discard take",
+            self.discard_take,
+            color="#7f1d1d",
+            font=("Segoe UI Semibold", 9),
+            padx=22,
+            pady=8,
+            state="disabled",
+        )
+        actions_row.addWidget(self.discard_btn)
+        actions_row.addStretch(1)
+
+        # The message line: the status text (set_status), then the Record check text (refresh_record_gate) in its color.
+        # The status bar under the tabs is hidden on this tab (see _on_tab). A long text wraps.
+        message, message_row = frame(None, PANEL, border=True, padx=10, pady=3, kind="h")
+        page.addWidget(message)
+        message_row.setSpacing(12)
+        self.record_message_label = label(message, "", fg=INK, font_spec=("Segoe UI", 8), wrap=True)
+        self.record_message_label.setTextFormat(Qt.TextFormat.RichText)
+        message_row.addWidget(self.record_message_label, 1)
+        message_row.addWidget(button(message, "Last report", self.show_report, color="#475569", font=("Segoe UI", 7), padx=12, pady=5))
+        message_row.addWidget(
+            button(message, "Open save folder", self.open_output_folder, color="#475569", font=("Segoe UI", 7), padx=12, pady=5)
+        )
+        self._show_record_message()
 
         self.record_grid = QWidget()
         self.record_grid_layout = QGridLayout(self.record_grid)
         self.record_grid_layout.setContentsMargins(0, 0, 0, 0)
         self.record_grid_layout.setSpacing(12)
-        page.addWidget(_margin(self.record_grid, 8, 8, 8, 8), 1)
+        page.addWidget(self.record_grid, 1)
 
     # ── navigation helpers ───────────────────────────────────────────────
 
-    def set_status(self, text: str) -> None:
+    # tab: the only tab that the message is for (the Library tab), or None for a message of the whole app. A message for a
+    # tab shows only while that tab is open, and goes when the tab closes (see _on_tab).
+    def set_status(self, text: str, *, tab: QWidget | None = None) -> None:
+        notebook = getattr(self, "notebook", None)
+        if tab is not None and (notebook is None or notebook.currentWidget() is not tab):
+            return
         self.status_label.setText(text)
+        self._status_tab = tab
+        self._record_status_text = text
+        self._show_record_message()
+
+    # The message line of the Record tab: the status text, and the Record check text in its color (bold for a warning).
+    # The lines of a text become one line.
+    def _show_record_message(self) -> None:
+        widget = getattr(self, "record_message_label", None)
+        if widget is None:
+            return
+        parts = [html.escape(" ".join(self._record_status_text.splitlines()))] if self._record_status_text else []
+        tip, fg = self._record_tip
+        if tip:
+            weight = "400" if fg == MUTED else "600"
+            parts.append(f'<span style="color: {fg}; font-weight: {weight};">{html.escape(" ".join(tip.splitlines()))}</span>')
+        text = "&nbsp;&nbsp;&nbsp;".join(parts)
+        if widget.text() != text:
+            widget.setText(text)
 
     # The take length on the Record tab, as mm:ss (h:mm:ss from 1 hour). fg changes the text color.
     def _show_record_time(self, fg: str | None = None) -> None:
@@ -820,11 +924,35 @@ class UnifiedApp:
         if fg is not None:
             set_label_colors(self.record_time_label, fg)
 
+    # A new sentence number (empty: None) is saved at once in settings.json.
+    def _sentence_changed(self, text: str) -> None:
+        settings.sentence_number = int(text) if text else None
+        if self.settings_path is not None:
+            save_settings(self.settings_path)
+        self._show_record_names()
+
+    # − and +: an empty number becomes 1 with +, and − stops at 0.
+    def _step_sentence(self, delta: int) -> None:
+        number = settings.sentence_number
+        if number is None:
+            if delta > 0:
+                self.sentence_entry.setText("1")
+            return
+        self.sentence_entry.setText(str(max(0, number + delta)))
+
+    # The Record tab names: the topic (the name of the save folder) in the top row, and in the header of each camera
+    # tile, the start of its file name (of the running take while Record runs, else of the next take).
+    def _show_record_names(self) -> None:
+        folder = Path(self.out_entry.text().strip()).name
+        topic = folder or "no save folder"
+        if self.topic_label.text() != topic:
+            self.topic_label.setText(topic)
+        for slot, tile in zip(self.session.slots, self._record_tiles, strict=False):
+            tile.show_take(self.session.file_prefix(slot))
+
     def _set_record_tip(self, text: str, fg: str = MUTED) -> None:
-        self.record_tip_label.setText(text)
-        if self.record_tip_label.property("tip_color") != fg:
-            self.record_tip_label.setProperty("tip_color", fg)
-            set_label_colors(self.record_tip_label, fg)
+        self._record_tip = (text, fg)
+        self._show_record_message()
 
     def show_library(self, path: Path | None = None) -> None:
         self.notebook.setCurrentWidget(self.library_page)
@@ -834,6 +962,11 @@ class UnifiedApp:
 
     def _on_tab(self) -> None:
         current = self.notebook.currentWidget()
+        # The Record tab shows the status text in its message line.
+        self.status_bar.setVisible(current is not self.record_page)
+        # A Library message (the file count, the file that plays) is only for the Library tab: it goes when the tab closes.
+        if self._status_tab is self.library_page and current is not self.library_page:
+            self.set_status("")
         if current is self.library_page:
             self.library.sync_folder(Path(self.out_entry.text()))
         elif current is self.record_page:
@@ -1099,11 +1232,27 @@ class UnifiedApp:
                 "Refresh, then try Camera 2 Start preview alone.",
             )
         else:
-            msg = f"{live} preview(s) showing video"
-            if waiting > 0:
-                msg += f" ({waiting} opened but no frames yet — wait or restart preview)"
-            self.set_status(f"{msg}.\nOpen Record when ready.")
+            text = _preview_count_text(live, opened)
+            self.set_status(text)
+            # The first frames often arrive after this message, so the UI tick writes it again (_refresh_preview_note).
+            self._preview_note = text if waiting > 0 else None
         self.refresh_record_gate()
+
+    # The preview count in the status bar after Start preview: written again when more previews show video, until all
+    # previews show video, or until the status bar has a different message.
+    def _refresh_preview_note(self) -> None:
+        note = self._preview_note
+        if note is None:
+            return
+        if self.status_label.text() != note:
+            self._preview_note = None
+            return
+        live = self._live_preview_count()
+        opened = len([s for s in self.session.slots if s.pipeline])
+        text = _preview_count_text(live, opened)
+        if text != note:
+            self.set_status(text)
+            self._preview_note = text if live < opened else None
 
     def _slot_preview_started(
         self, slot_id: int, error: str | None, *, cancelled: bool = False
@@ -1283,7 +1432,6 @@ class UnifiedApp:
                 widget.setParent(None)
                 widget.deleteLater()
         self._record_tiles = []
-        self._record_status_rows = []
         slots = self.session.slots
         cols = 2 if len(slots) > 1 else 1
         # QGridLayout keeps its old rows. An old row with stretch takes height when it is empty.
@@ -1292,143 +1440,114 @@ class UnifiedApp:
         for col in range(cols):
             self.record_grid_layout.setColumnStretch(col, 1)
         for index, slot in enumerate(slots):
-            cell, cell_layout = frame(self.record_grid, PANEL, border=True)
-            cell_layout.setContentsMargins(1, 1, 1, 1)
-            self.record_grid_layout.addWidget(cell, index // cols, index % cols)
+            tile = RecordTile(self.record_grid)
+            tile.set_title(f"Camera {slot.slot_id + 1}")
+            self.record_grid_layout.addWidget(tile, index // cols, index % cols)
             self.record_grid_layout.setRowStretch(index // cols, 1)
-            title = label(
-                cell,
-                f"Camera {slot.slot_id + 1}  ·  {slot.prefix}"
-                + ("  ·  armed" if slot.armed else "  ·  not armed"),
-                fg=INK,
-                font_spec=("Segoe UI Semibold", 10),
-                padx=10,
-                pady=6,
-            )
-            cell_layout.addWidget(title)
-            # The status row: a colored badge and the detail text. Under it, one line for each queue of the camera.
-            status_box, status_layout = frame(cell, PANEL, padx=10, pady=4)
-            top_box, top_row = frame(status_box, PANEL, kind="h")
-            badge = label(top_box, "", font_spec=("Segoe UI Semibold", 10), padx=10, pady=3)
-            detail = label(top_box, "", fg=INK, font_spec=("Segoe UI", 10))
-            top_row.addWidget(badge)
-            top_row.addSpacing(10)
-            top_row.addWidget(detail, 1)
-            queue_box = QWidget(status_box)
-            queue_grid = QGridLayout(queue_box)
-            queue_grid.setContentsMargins(0, 4, 0, 0)
-            queue_grid.setHorizontalSpacing(10)
-            queue_grid.setVerticalSpacing(2)
-            queue_grid.setColumnStretch(3, 1)
-            status_layout.addWidget(top_box)
-            status_layout.addWidget(queue_box)
-            cell_layout.addWidget(status_box)
-            self._record_status_rows.append((badge, detail, queue_grid, {}))
-            tile = image_label(cell, "No preview")
-            cell_layout.addWidget(_margin(tile, 4, 0, 4, 4), 1)
             self._record_tiles.append(tile)
         self._record_tile_frames = [None] * len(self._record_tiles)
+        self._show_record_names()
         self._tick_record_status()
 
-    # The recording status row of each camera on the Record tab (Pipeline.record_status), at each full tick.
-    # A widget changes only when its value changes.
+    # The header badge and detail, and the Queues, Camera and Last take groups of each Record tile (Pipeline.record_status),
+    # at each full tick. A widget changes only when its value changes.
     def _tick_record_status(self) -> None:
-        if len(self._record_status_rows) != len(self.session.slots):
+        if len(self._record_tiles) != len(self.session.slots):
             return
-        for slot, (badge, detail, queue_grid, queue_rows) in zip(self.session.slots, self._record_status_rows, strict=False):
-            queues: list[tuple[str, float | None, str]] = []
-            if slot.pipeline is None:
+        for slot, tile in zip(self.session.slots, self._record_tiles, strict=False):
+            pipeline = slot.pipeline
+            queues: list[tuple[str, float | None, str, str]] = []
+            # The queues that the camera does not use, with the gray text of each. With no preview, each queue shows "—".
+            unused: dict[str, str] = {}
+            if pipeline is None:
                 phase, text = "preview_off", "Start the preview on the Setup tab"
             else:
-                phase, text, queues = slot.pipeline.record_status()
-                if not phase:
+                phase, text, queues = pipeline.record_status()
+                if phase in _TAKE_RESULTS and slot.slot_id in self._take_names:
+                    wanted_codec = str(getattr(pipeline.processor, "codec", "") or "")
+                    self._last_takes[slot.slot_id] = (self._take_names[slot.slot_id], phase, pipeline.last_report, wanted_codec)
+                # The header shows the camera now: Ready also after a save or a Discard.
+                if phase in {"", "saved", "saved_dropped", "discarded"}:
                     phase, text = ("ready", "Press Record to start") if slot.armed else ("not_armed", "This camera does not record")
-            badge_text, fg, bg = _RECORD_BADGES[phase]
-            if badge.text() != badge_text:
-                badge.setText(badge_text)
-                set_label_colors(badge, fg, bg, padx=10, pady=3)
-            if detail.text() != text:
-                detail.setText(text)
-            self._show_queue_rows(queue_grid, queue_rows, queues)
+                unused = dict.fromkeys(QUEUE_NAMES, "not used by this camera")
+                cam = slot.camera
+                if cam is not None and cam.kind == "realsense" and (slot.record_bag or pipeline.active_bag_path is not None):
+                    unused[".db3 queue"] = "the SDK writes the .db3: no count"
+            tile.show_state(_RECORD_BADGES[phase], text)
+            tile.show_queues({name: (fill, queued, dropped) for name, fill, queued, dropped in queues}, unused)
+            tile.show_camera(camera_values(slot, pipeline.source) if pipeline is not None else None)
+            self._show_last_take(tile, self._last_takes.get(slot.slot_id))
 
-    # One line for each queue: the name, the fill bar (none for the real-time buffer), and the count. A line is made the
-    # first time its queue shows, and hidden while the queue is not there.
+    # The Last take group of a tile: the take name and its result, and the values of its report. A problem value is amber:
+    # an MPEG-4 file when the Recording settings asked for another codec, dropped frames, missing frames (the gaps in the
+    # frame numbers that reached the MP4 writer), slow encodes, and a needed fps fix that did not happen.
     @staticmethod
-    def _show_queue_rows(
-        grid: QGridLayout, rows: dict[str, tuple[QLabel, QProgressBar, QLabel]], queues: list[tuple[str, float | None, str]]
-    ) -> None:
-        box = grid.parentWidget()
-        shown = {queue[0] for queue in queues}
-        for name, (name_label, bar, count) in rows.items():
-            if name_label.isVisibleTo(box) != (name in shown):
-                name_label.setVisible(name in shown)
-                count.setVisible(name in shown)
-                if name not in shown:
-                    bar.hide()
-        for name, fill, text in queues:
-            if name not in rows:
-                bar = QProgressBar(box)
-                bar.setRange(0, 1000)
-                bar.setTextVisible(False)
-                bar.setFixedSize(180, 10)
-                rows[name] = (label(box, name, fg=INK, font_spec=("Segoe UI", 10)), bar, label(box, "", fg=INK, font_spec=("Segoe UI", 10)))
-                row = _QUEUE_ROWS.index(name)
-                grid.addWidget(rows[name][0], row, 0)
-                grid.addWidget(bar, row, 1, Qt.AlignmentFlag.AlignVCenter)
-                grid.addWidget(rows[name][2], row, 2)
-            _name_label, bar, count = rows[name]
-            if count.text() != text:
-                count.setText(text)
-            if bar.isVisibleTo(box) != (fill is not None):
-                bar.setVisible(fill is not None)
-            if fill is None:
-                continue
-            bar.setValue(round(min(fill, 1.0) * 1000))
-            # Green below half full, amber below 90 %, red from 90 %.
-            color = "#16a34a" if fill < 0.5 else "#d97706" if fill < 0.9 else "#dc2626"  # noqa: PLR2004
-            if bar.property("chunk_color") != color:
-                bar.setProperty("chunk_color", color)
-                bar.setStyleSheet(
-                    f"QProgressBar {{ background: #e2e8f0; border: 1px solid {BORDER}; border-radius: 3px; }}"
-                    f"QProgressBar::chunk {{ background: {color}; border-radius: 3px; }}"
-                )
+    def _show_last_take(tile: RecordTile, take: tuple[str, str, dict, str] | None) -> None:
+        if take is None:
+            tile.show_last_take("Last take", None, "no take yet", [("—", False)] * len(LAST_TAKE_NAMES))
+            return
+        name, phase, report, wanted_codec = take
+        summary = "files in _discarded" if phase == "discarded" else ""
+        if not report or "error" in report:
+            tile.show_last_take(f"Last take {name}", _TAKE_RESULTS[phase], summary, [("—", False)] * len(LAST_TAKE_NAMES))
+            return
+        read = int(report.get("frames_read_by_camera") or 0)
+        encoded = int(report.get("frames_processed") or 0)
+        written = int(report.get("frames_written") or 0)
+        dropped = sum(int(report.get(key) or 0) for key in DROP_KEYS)
+        missing = sum(max(int(got) - int(expected), 0) for expected, got in report.get("sequence_gaps") or [])
+        slow = int(report.get("slow_encodes") or 0)
+        codec = str(report.get("codec") or "")
+        if report.get("fps_corrected"):
+            fix = f"done: {report.get('container_fps')} fps"
+        elif report.get("fps_mismatch"):
+            fix = f"needed: {report.get('suggested_container_fps')} fps"
+        else:
+            fix = "not needed"
+        rows = [
+            (codec or "—", "mp4v" in codec and wanted_codec != "mp4v"),
+            (str(read), False),
+            (str(encoded), False),
+            (str(written), False),
+            (str(dropped), dropped > 0),
+            (str(missing) if missing else "none", missing > 0),
+            (f"{slow} of {encoded}", slow > 0),
+            (fix, bool(report.get("fps_mismatch")) and not report.get("fps_corrected")),
+        ]
+        tile.show_last_take(f"Last take {name}", _TAKE_RESULTS[phase], summary, rows)
 
-    # Between the full ticks, a tile is drawn only for a new frame.
-    def _tick_record_tiles(self, *, full: bool = True) -> None:
+    # A tile is drawn only for a new frame or a new video size. The whole frame fits in the video box (no crop).
+    def _tick_record_tiles(self) -> None:
         if len(self._record_tiles) != len(self.session.slots):
             return
         for index, (slot, tile) in enumerate(zip(self.session.slots, self._record_tiles, strict=False)):
             frame_bgr = slot.get_preview_frame()
             if frame_bgr is None:
                 continue
-            if not full and frame_bgr is self._record_tile_frames[index]:
-                continue
-            self._record_tile_frames[index] = frame_bgr
-            tw = tile.width()
-            th = tile.height()
+            tw, th = tile.video_size()
             if tw < settings.min_tile_px or th < settings.min_tile_px:
                 continue
+            drawn = self._record_tile_frames[index]
+            if drawn is not None and drawn[0] is frame_bgr and drawn[1] == (tw, th) and tile.has_frame():
+                continue
+            self._record_tile_frames[index] = (frame_bgr, (tw, th))
             src = slot.pipeline.source if slot.pipeline else None
             depth = slot.get_depth_preview_frame()
             try:
                 if depth is not None and getattr(src, "device_tag", "") == "realsense":
-                    half = max(tw // 2, 40)
-                    left = bgr_to_rgb_fill(frame_bgr, half, th)
-                    right = bgr_to_rgb_fill(depth, max(tw - half, 40), th)
+                    half = max(tw // 2, 1)
+                    left = bgr_to_rgb_fit(frame_bgr, half, th)
+                    right = bgr_to_rgb_fit(depth, max(tw - half, 1), th)
                     if left.shape[0] != right.shape[0] or left.ndim != right.ndim:
-                        rgb = bgr_to_rgb_fill(frame_bgr, tw, th)
+                        rgb = bgr_to_rgb_fit(frame_bgr, tw, th)
                     else:
                         rgb = np.concatenate([left, right], axis=1)
                 else:
-                    rgb = bgr_to_rgb_fill(frame_bgr, tw, th)
+                    rgb = bgr_to_rgb_fit(frame_bgr, tw, th)
             except Exception:
                 logger.exception("record tile draw failed")
                 continue
-            if src is not None:
-                prefs = preview_settings_for(slot.camera)
-                top = barcode_rows_on_tile(frame_bgr, prefs.scale_percent, tw, th)
-                rgb = overlay_hud(rgb, hud_lines_for_source(slot, src), prefs, top)
-            show_rgb(tile, rgb)
+            tile.show_frame(rgb)
 
     # ── recording ────────────────────────────────────────────────────────
 
@@ -1450,14 +1569,19 @@ class UnifiedApp:
         # Stop stays available while a preview is opening so it can cancel.
         self.stop_all_btn.setEnabled(not recording)
         self.out_entry.setEnabled(enabled)
+        for widget in (self.sentence_entry, self.sentence_minus_btn, self.sentence_plus_btn):
+            widget.setEnabled(enabled)
         if recording:
             self.record_btn.setEnabled(False)
             self.stop_record_btn.setEnabled(not busy)
+            self.discard_btn.setEnabled(not busy)
         elif busy:
             self.record_btn.setEnabled(False)
             self.stop_record_btn.setEnabled(False)
+            self.discard_btn.setEnabled(False)
         else:
             self.stop_record_btn.setEnabled(False)
+            self.discard_btn.setEnabled(bool(self.session.last_take_stems))
             self.refresh_record_gate()
 
     def _capture_bag_intent(self) -> dict[int, bool]:
@@ -1478,6 +1602,31 @@ class UnifiedApp:
         self.session.bag_intent = dict(intent)
         return intent
 
+    # The MP4 files of the sentence number in the save folder: the names that start with "<number>-<prefix>_" for an armed
+    # camera. Empty without a sentence number. A discarded take is in "<save folder>_discarded", so it does not count.
+    def _takes_of_sentence(self) -> list[str]:
+        number = settings.sentence_number
+        folder = self.session.out_dir
+        starts = tuple(f"{number}-{s.prefix}_" for s in self.session.slots if s.armed)
+        if number is None or not starts or not folder.is_dir():
+            return []
+        return sorted(p.name for p in folder.iterdir() if p.suffix.lower() == ".mp4" and p.name.startswith(starts))
+
+    # Record of a sentence that already has a take: the question. No is the default button, so Enter does not record.
+    def _confirm_repeat(self, files: list[str]) -> bool:
+        number = settings.sentence_number
+        listed = "\n".join(files[: settings.max_listed_files])
+        if len(files) > settings.max_listed_files:
+            listed += f"\n…and {len(files) - settings.max_listed_files} more"
+        answer = QMessageBox.question(
+            self.root,
+            "Sentence already recorded",
+            f"Sentence {number} already has a take in this topic:\n{listed}\n\nRecord sentence {number} again?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
     def start_recording(self) -> None:
         if self.busy or self.session.is_recording:
             return
@@ -1491,6 +1640,10 @@ class UnifiedApp:
             self._sync_all()
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self.root, "Recording", str(exc))
+            return
+        repeats = self._takes_of_sentence()
+        if repeats and not self._confirm_repeat(repeats):
+            self.set_status(f"Record cancelled: sentence {settings.sentence_number} already has a take.")
             return
 
         # Capture checkbox state BEFORE busy/lock — this is what Record will use.
@@ -1526,6 +1679,8 @@ class UnifiedApp:
             )
 
         self._set_busy(busy=True)
+        # The take names are set only when the start succeeds, so a failed start does not change the Last take group.
+        self._take_names = {}
         # Re-apply after lock so nothing in set_locked can drop the flag.
         for s in self.session.slots:
             s.record_bag = bag_intent.get(s.slot_id, False)
@@ -1552,6 +1707,8 @@ class UnifiedApp:
             QMessageBox.critical(self.root, "Recording", error)
             return
         self._set_busy(busy=False, recording=True)
+        self._take_names = {s.slot_id: self.session.file_prefix(s) for s in self.session.slots if s.armed}
+        self._sentence_advanced_from = None
         self._record_t0 = time.monotonic()
         self._show_record_time(fg=RED)
         n = max(1, len(paths))
@@ -1674,6 +1831,20 @@ class UnifiedApp:
                 + ", ".join(f"{p} x{n}" for p, n in bag_drops)
                 + " (MP4 path separate)."
             )
+        # A successful save: each camera of the take has a report with no error, frames, and its MP4 file, and no
+        # checked .bag is missing. Then the sentence number goes up by 1 (a take with frame drops counts as saved).
+        saved_ok = (
+            bool(reports)
+            and not bag_missing
+            and all(
+                "error" not in r and int(r.get("frames_read_by_camera") or 0) > 0 and Path(str(r.get("output_path") or "")).is_file()
+                for r in reports.values()
+            )
+        )
+        self._sentence_advanced_from = None
+        if saved_ok and settings.sentence_number is not None:
+            self._sentence_advanced_from = settings.sentence_number
+            self.sentence_entry.setText(str(settings.sentence_number + 1))
         self.set_status(status)
         self._set_record_tip("Recording stopped.\nArm cameras and start previews to record again.")
         if bag_missing:
@@ -1701,7 +1872,7 @@ class UnifiedApp:
             cam = slot.camera
             cam_label = getattr(cam, "name", None) or "unassigned"
             no_capture.append(
-                f"Camera {slot.slot_id + 1} · prefix={slot.prefix!r} · {cam_label}"
+                f"Camera {slot.slot_id + 1}, prefix={slot.prefix!r}, {cam_label}"
             )
         if no_capture:
             QMessageBox.critical(
@@ -1778,6 +1949,54 @@ class UnifiedApp:
                 on_review=self.show_library,
                 review_label="Open in Library",
             )
+
+    # Discard take. During Record: a fast stop (no MP4 drain, no .db3 drain, no fps fix), then the files of the take move
+    # to "<save folder>_discarded". After a save: only the move. The sentence number goes back to the number of the take.
+    def discard_take(self) -> None:
+        if self._stopping:
+            return
+        recording = self.session.is_recording
+        if not recording and (self.busy or not self.session.last_take_stems):
+            return
+        self._stopping = True
+        if recording:
+            self._show_record_time(fg=MUTED)
+            self._record_t0 = None
+        self._set_busy(busy=True, recording=recording)
+        self._set_record_tip("Discarding the take…")
+        self.set_status("Discarding the take…")
+
+        def worker() -> None:
+            moved: list[str] = []
+            error: str | None = None
+            try:
+                if recording:
+                    self.session.stop_recording_armed(discard=True)
+                moved = self.session.discard_last_take()
+            except Exception as exc:
+                logger.exception("discard take failed")
+                error = str(exc)
+            call_in_ui(lambda: self._take_discarded(moved, error))
+
+        threading.Thread(target=worker, name="app-discard", daemon=True).start()
+
+    def _take_discarded(self, moved: list[str], error: str | None) -> None:
+        self._stopping = False
+        self.last_reports = {}
+        if self._sentence_advanced_from is not None:
+            self.sentence_entry.setText(str(self._sentence_advanced_from))
+            self._sentence_advanced_from = None
+        self._set_busy(busy=False)
+        for card in self.cards:
+            card.restore_bag_checkbox()
+        if error:
+            self.set_status(f"Discard take failed: {error}")
+            QMessageBox.critical(self.root, "Discard take", error)
+            return
+        folder = self.session.last_take_dir
+        again = "" if settings.sentence_number is None else f"\nRecord sentence {settings.sentence_number} again."
+        self.set_status(f"Take discarded: {len(moved)} item(s) moved to {folder.with_name(folder.name + '_discarded')}.{again}")
+        self._set_record_tip("The take is discarded.")
 
     def _convert_mismatched_async(self, mismatched: list[tuple[CameraSlot, dict]]) -> None:
         self._set_busy(busy=True)
@@ -1902,7 +2121,7 @@ class UnifiedApp:
         if self._closing:
             return
         # The timer runs at the highest Preview fps, in equal parts of settings.ui_tick_ms.
-        # A full tick (one in each settings.ui_tick_ms) also updates the status labels and the HUD.
+        # A full tick (one in each settings.ui_tick_ms) also updates the status labels and the camera values.
         top_fps = max(settings.preview_elgato.fps, settings.preview_realsense.fps, settings.preview_other.fps)
         parts = max(1, math.ceil(settings.ui_tick_ms * top_fps / 1000))
         full = self._tick_count % parts == 0
@@ -1918,17 +2137,20 @@ class UnifiedApp:
                     logger.exception("preview tick failed for slot %s", getattr(card, "slot_id", "?"))
         elif page is self.record_page:
             self._tick_record_page(full=full)
+        if full:
+            self._refresh_preview_note()
         self._tick_timer.start(round(settings.ui_tick_ms / parts))
 
     # The Record tab: the tiles at each tick; the status lines, the tip and the Record button at each full tick.
     def _tick_record_page(self, *, full: bool) -> None:
         try:
-            self._tick_record_tiles(full=full)
+            self._tick_record_tiles()
         except Exception:
             logger.exception("record preview tick failed")
         if not full:
             return
         self._show_record_time()
+        self._show_record_names()
         try:
             self._tick_record_status()
         except Exception:

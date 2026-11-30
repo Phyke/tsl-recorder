@@ -32,6 +32,12 @@ from recorder.uvc_rosbag import UvcRos2Bag
 
 logger = logging.getLogger("poc1.pipeline")
 
+# The report fields of the dropped frames of a take, of all kinds. Their sum is the dropped count of a saved take.
+DROP_KEYS = (
+    "dropped_capture_frames", "dropped_ffmpeg_queue", "dropped_processor_queue", "dropped_at_stop", "dropped_recorder_queue",
+    "bag_dropped",
+)
+
 
 class CvCaptureSource:
     """Wraps cv2.VideoCapture (webcam / virtual cam / capture card)."""
@@ -455,7 +461,9 @@ class Pipeline:
     def _align_elgato_fps(self) -> None:
         self._align_capture_fps()
 
-    def stop_recording(self) -> dict:
+    # discard: the take is not kept (Discard take), so the stop removes the frames that wait in the MP4 queue and the .db3
+    # queue, and does not fix the MP4 fps.
+    def stop_recording(self, *, discard: bool = False) -> dict:
         """Stop record path, keep preview alive if it was running."""
         self.record_phase = "stopping"
         expected_bag = None
@@ -473,6 +481,10 @@ class Pipeline:
         self._rtbuf_take = (max(rtbuf[0] - self._rtbuf_base, 0), rtbuf[1]) if rtbuf is not None else None
         ffq = self._ffmpeg_queue()
         self._ffq_take = max(ffq[2] - self._ffq_base, 0) if ffq is not None else None
+        if discard:
+            self.camera_handler.processor_queue.discard_all()
+            if self._uvc_bag is not None:
+                self._uvc_bag.discard_queued()
         # Pause the .db3 on the same beat the MP4 stops accepting frames.
         # Doing this after pause_reads lets the SDK keep writing while Python
         # has already stopped, or the other way around if the queue still drains.
@@ -575,7 +587,8 @@ class Pipeline:
                 raise RuntimeError(msg)
         # Auto-fix Elgato/webcam playback when stamp still disagrees with delivery.
         if (
-            self.recorder is not None
+            not discard
+            and self.recorder is not None
             and report.get("fps_mismatch")
             and (
                 getattr(self.source, "device_tag", "") == "elgato"
@@ -593,7 +606,7 @@ class Pipeline:
 
     # The status of this camera on the Record tab: the phase, the detail text, and the queues (record_queues).
     # The phase is "" when no record start or stop has happened yet, and "saved_dropped" for a saved take with dropped frames.
-    def record_status(self) -> tuple[str, str, list[tuple[str, float | None, str]]]:
+    def record_status(self) -> tuple[str, str, list[tuple[str, float | None, str, str]]]:
         queues = self.record_queues()
         mp4_queue = self.camera_handler.processor_queue
         bag = self._uvc_bag
@@ -602,16 +615,12 @@ class Pipeline:
             if bag is not None:
                 text = "Writing the MP4 and the .db3"
             elif self.active_bag_path is not None:
-                text = "Writing the MP4\nThe RealSense SDK writes the .db3 (its queue is not readable)"
+                text = "Writing the MP4. The RealSense SDK writes the .db3 (its queue is not readable)."
             return "recording", text, queues
         if self.record_phase == "saved":
             report = self.last_report
-            drop_keys = (
-                "dropped_capture_frames", "dropped_ffmpeg_queue", "dropped_processor_queue", "dropped_at_stop", "dropped_recorder_queue",
-                "bag_dropped",
-            )
-            dropped = sum(int(report.get(key, 0) or 0) for key in drop_keys)
-            text =f"{report.get('frames_written', 0)} frames written  ·  {dropped} dropped  ·  ready for the next take"
+            dropped = sum(int(report.get(key, 0) or 0) for key in DROP_KEYS)
+            text = f"{report.get('frames_written', 0)} frames written, {dropped} dropped"
             return ("saved_dropped" if dropped else "saved"), text, queues
         statuses = {
             "starting": "Opening the writers…",
@@ -620,7 +629,8 @@ class Pipeline:
             "finishing_db3": f"{bag.queued() if bag is not None else 0} frames left in the .db3 queue",
             "saving": "Closing the files…",
             "fixing_fps": "Fixing the MP4 playback speed…",
-            "failed": "See the status bar for the cause",
+            "failed": "The message line above gives the cause",
+            "discarded": "The files of the take are in the _discarded folder",
         }
         return self.record_phase, statuses.get(self.record_phase, ""), queues
 
@@ -648,23 +658,22 @@ class Pipeline:
         left = self.processor.drain_seconds_left()
         if left is None:
             return ""
-        return f"  ·  {left} s left of the {self.processor.drain_s:g} s drain limit"
+        return f", {left} s left of the {self.processor.drain_s:g} s drain limit"
 
     # The buffers and queues of this camera that the app can read, in the order of the frames: (name, fill from 0 to 1
-    # or None for no bar, count text). The real-time buffer has no fill value: ffmpeg reports only its drops. The drops of
-    # the real-time buffer and of the ffmpeg queue count from the record start, and are fixed at Stop. The .db3 queue
-    # shows only while a .db3 is open.
-    def record_queues(self) -> list[tuple[str, float | None, str]]:
-        queues: list[tuple[str, float | None, str]] = []
+    # or None for no bar, the frames in the queue, the dropped frames). The real-time buffer has no fill value: ffmpeg
+    # reports only its drops, and the fill at the last drop. The drops of the real-time buffer and of the ffmpeg queue
+    # count from the record start, and are fixed at Stop. The .db3 queue is in the list only while a .db3 is open.
+    def record_queues(self) -> list[tuple[str, float | None, str, str]]:
+        queues: list[tuple[str, float | None, str, str]] = []
 
-        def add(name: str, queued: int, limit: int, dropped: int | None) -> None:
-            text = f"{queued} / {limit}" + ("" if dropped is None else f"  ·  dropped {dropped}")
-            queues.append((name, queued / max(limit, 1), text))
+        def add(name: str, queued: int, limit: int, dropped: int) -> None:
+            queues.append((name, queued / max(limit, 1), f"{queued} / {limit}", str(dropped)))
 
         rtbuf = self._ffmpeg_rtbuf()
         if rtbuf is not None:
             drops, percent = self._rtbuf_take or (max(rtbuf[0] - self._rtbuf_base, 0), rtbuf[1])
-            queues.append(("Real-time buffer", None, f"dropped {drops}" + (f"  ·  last drop at {percent} % full" if drops else "")))
+            queues.append(("Real-time buffer", None, f"last drop {percent} % full" if drops else "—", str(drops)))
         ffq = self._ffmpeg_queue()
         if ffq is not None:
             add("ffmpeg queue", ffq[0], ffq[1], self._ffq_take if self._ffq_take is not None else max(ffq[2] - self._ffq_base, 0))
@@ -672,8 +681,8 @@ class Pipeline:
         add("MP4 queue", mp4_queue.qsize(), mp4_queue.maxsize, mp4_queue.dropped_count)
         # The frames that Stop deleted at the end of the drain limit: a separate count, after the queue drops.
         if self.processor.dropped_at_stop:
-            name, fill, text = queues[-1]
-            queues[-1] = (name, fill, f"{text}  ·  dropped at Stop {self.processor.dropped_at_stop}")
+            name, fill, queued, dropped = queues[-1]
+            queues[-1] = (name, fill, queued, f"{dropped} + {self.processor.dropped_at_stop} at Stop")
         bag = self._uvc_bag
         if bag is not None:
             add(".db3 queue", bag.queued(), bag.queue_limit, bag.dropped)

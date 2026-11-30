@@ -6,6 +6,7 @@ Each slot owns its own POC-1 Pipeline instance (no shared camera handles).
 """
 
 import logging
+import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -148,6 +149,11 @@ class MultiCamSession:
         self.bag_intent: dict[int, bool] = {}
         # The station name from the Settings tab ("" when not set). Record writes it into each recording report.
         self.station = ""
+        # The file name starts ("<name>_<stamp>") and the save folder of the last take that started, for Discard take.
+        # Empty when there is no take to discard.
+        self.last_take_stems: list[str] = []
+        self.last_take_dir = self.out_dir
+        self._last_take_slots: list[int] = []
 
     @property
     def is_recording(self) -> bool:
@@ -262,6 +268,11 @@ class MultiCamSession:
             self.stop_slot_preview(slot_id)
         slot.mode = mode
         slot.status = f"mode {mode.label()}"
+
+    # The start of the file names of a camera: "<sentence number>-<prefix>", or only the prefix when no sentence number is set.
+    def file_prefix(self, slot: CameraSlot) -> str:
+        number = settings.sentence_number
+        return slot.prefix if number is None else f"{number}-{slot.prefix}"
 
     def set_prefix(self, slot_id: int, prefix: str) -> None:
         """R4 — naming prefix for this slot's files."""
@@ -508,8 +519,9 @@ class MultiCamSession:
                             live = 0.0
                         if live >= settings.min_live_fps:
                             s.pipeline.preview_fps_hint = live
-                    mp4 = self.out_dir / f"{s.prefix}_{stamp}.mp4"
-                    csv = meta_dir / f"{s.prefix}_{stamp}_sysmon.csv"
+                    name = self.file_prefix(s)
+                    mp4 = self.out_dir / f"{name}_{stamp}.mp4"
+                    csv = meta_dir / f"{name}_{stamp}_sysmon.csv"
                     bag = None
                     want_bag = bool(intent.get(s.slot_id, s.record_bag))
                     if want_bag:
@@ -520,11 +532,11 @@ class MultiCamSession:
                             if getattr(src, "mode", "") != "hardware":
                                 _raise_slot_error(s, "RealSense .bag needs a live hardware stream.")
                             bag = with_sdk_record_suffix(
-                                self.out_dir / f"{s.prefix}_{stamp}.bag"
+                                self.out_dir / f"{name}_{stamp}.bag"
                             )
                         elif s.camera.device_tag == "elgato":
                             # ROS2 color bag (JPEG), not Intel SDK .bag.
-                            bag = self.out_dir / f"{s.prefix}_{stamp}_color"
+                            bag = self.out_dir / f"{name}_{stamp}_color"
                         else:
                             _raise_slot_error(s, "SDK/ROS bag is only for RealSense or Elgato.")
                         s.record_bag = True
@@ -636,10 +648,48 @@ class MultiCamSession:
                         logger.debug("Could not stop the recording of camera slot %s", s.slot_id, exc_info=True)
                 raise
             self._recording = True
+            self.last_take_stems = [f"{self.file_prefix(s)}_{stamp}" for s in started]
+            self.last_take_dir = self.out_dir
+            self._last_take_slots = [s.slot_id for s in started]
             logger.info("D1 recording started on %d armed slot(s)", len(paths))
             return paths
 
-    def stop_recording_armed(self) -> dict[str, dict]:
+    # Discard take: moves each file and folder of the last take (in the save folder and in meta/) to the folder
+    # "<save folder>_discarded", next to the save folder (the validator reads all subfolders of a folder). Returns the moved
+    # names. Raises when there is no take, or when an item cannot move (the items before it are moved).
+    def discard_last_take(self) -> list[str]:
+        stems = list(self.last_take_stems)
+        if not stems:
+            msg = "There is no take to discard"
+            raise RuntimeError(msg)
+        out_dir = self.last_take_dir
+        if out_dir.parent == out_dir:
+            msg = f"Discard take needs a save folder that is not a drive root: {out_dir}"
+            raise RuntimeError(msg)
+        target = out_dir.with_name(f"{out_dir.name}_discarded")
+        moved: list[str] = []
+        for folder, dest in ((out_dir, target), (out_dir / "meta", target / "meta")):
+            if not folder.is_dir():
+                continue
+            for item in sorted(folder.iterdir()):
+                if not any(item.name == s or item.name.startswith((f"{s}.", f"{s}_")) for s in stems):
+                    continue
+                dest.mkdir(parents=True, exist_ok=True)
+                to = dest / item.name
+                n = 1
+                while to.exists():
+                    to = dest / f"{item.stem}_{n}{item.suffix}"
+                    n += 1
+                shutil.move(str(item), str(to))
+                moved.append(item.name)
+        self.last_take_stems = []
+        for slot in self.slots:
+            if slot.slot_id in self._last_take_slots and slot.pipeline is not None:
+                slot.pipeline.record_phase = "discarded"
+        logger.info("Discarded take %s: moved %d item(s) to %s", stems, len(moved), target)
+        return moved
+
+    def stop_recording_armed(self, *, discard: bool = False) -> dict[str, dict]:
         """
         Stop all active recordings; return per-prefix reports.
 
@@ -675,7 +725,7 @@ class MultiCamSession:
             try:
                 if slot.pipeline is None:
                     _raise_slot_error(slot, "has no pipeline.")
-                report = slot.pipeline.stop_recording()
+                report = slot.pipeline.stop_recording(discard=discard)
                 slot.last_report = report
                 drops = "OK" if report.get("no_frame_drops") else "DROPS"
                 slot.status = (

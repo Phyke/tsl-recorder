@@ -17,23 +17,12 @@ class PreviewSettings(BaseModel):
     fps_choices: ClassVar[tuple[int, ...]] = (5, 10, 15, 30, 60)
     # The size of the preview copy, in percent of the camera frame (x1, x0.75, x0.5, x0.25).
     scale_choices: ClassVar[tuple[int, ...]] = (100, 75, 50, 25)
-    # The height of one HUD text line in pixels. At 18 px the font scale is 0.48.
-    font_px_choices: ClassVar[tuple[int, ...]] = (12, 14, 16, 18, 20, 24, 28, 32)
-    hud_base_font_px: ClassVar[int] = 18
-    # The HUD text colors in RGB (the tile is RGB when the HUD is drawn).
-    hud_colors: ClassVar[dict[str, tuple[int, int, int]]] = {
-        "green": (40, 255, 90),
-        "white": (255, 255, 255),
-        "yellow": (255, 230, 0),
-        "cyan": (0, 230, 255),
-        "red": (255, 60, 60),
-        "black": (0, 0, 0),
-    }
+    # The HUD settings of older settings.json files. The HUD is now a label table next to the video, so load_settings
+    # drops these keys.
+    removed_keys: ClassVar[tuple[str, ...]] = ("font_px", "color")
 
     fps: Literal[fps_choices] = 15
     scale_percent: Literal[scale_choices] = 100
-    font_px: Literal[font_px_choices] = 18
-    color: Literal[tuple(hud_colors)] = "green"
 
 
 # The recording settings of one camera type (RealSense, Elgato, or Other). The Recording page of the Settings tab sets them.
@@ -194,6 +183,8 @@ class Settings(BaseModel):
     save_folder: str = ""
     camera_slots: int = Field(2, ge=camera_slot_range[0], le=camera_slot_range[1])
     station: Literal[("", *stations)] = ""
+    # The sentence number of the next take (the Record tab), or None. The file names start with "<number>-<prefix>".
+    sentence_number: int | None = Field(None, ge=0)
     # The defaults keep the old 960 px preview width for 1920 (Elgato) and 1280 (RealSense) frames.
     preview_elgato: PreviewSettings = Field(default_factory=lambda: PreviewSettings(scale_percent=50))
     preview_realsense: PreviewSettings = Field(default_factory=lambda: PreviewSettings(scale_percent=75))
@@ -221,9 +212,26 @@ def recording_settings_for(device_tag: str) -> RecordingSettings:
 def load_settings(path: Path) -> None:
     if not path.exists():
         return
-    loaded = Settings.model_validate_json(path.read_text(encoding="utf-8"))
+    loaded = Settings.model_validate_json(_without_removed_keys(path.read_text(encoding="utf-8")))
     for name in Settings.model_fields:
         setattr(settings, name, getattr(loaded, name))
+
+
+# The text of settings.json without the keys that the app no longer has (PreviewSettings.removed_keys), so an older file
+# still loads. A file that is not a JSON object stays as it is, and the validation gives its error.
+def _without_removed_keys(text: str) -> str:
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return text
+    if not isinstance(data, dict):
+        return text
+    for name in ("preview_elgato", "preview_realsense", "preview_other"):
+        section = data.get(name)
+        if isinstance(section, dict):
+            for key in PreviewSettings.removed_keys:
+                section.pop(key, None)
+    return json.dumps(data)
 
 
 def save_settings(path: Path) -> None:

@@ -33,7 +33,6 @@ from recorder.theme import (
     INK,
     MUTED,
     PANEL,
-    SURFACE,
     NoWheelComboBox,
     button,
     combo_text,
@@ -83,19 +82,7 @@ class LibraryPage(QFrame):
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(0)
 
-        tip, tip_layout = frame(self, SURFACE, padx=16, pady=10)
-        column.addWidget(tip)
-        tip_layout.addWidget(
-            label(
-                tip,
-                "Library: select MP4 → Play.\nSelect RealSense .db3/.bag → Export to MP4 → Play.\n"
-                "Record saves MP4 + .db3 in the folder; JSON/CSV are in meta/.",
-                fg=MUTED,
-                font_spec=("Segoe UI", 9),
-                wrap=True,
-            )
-        )
-
+        # The help text of this tab is in the How to use tab (the Library section).
         bar, bar_row = frame(self, BG, padx=16, pady=8, kind="h")
         column.addWidget(bar)
         bar_row.addWidget(label(bar, "Folder", fg=MUTED, font_spec=("Segoe UI Semibold", 9)))
@@ -226,7 +213,7 @@ class LibraryPage(QFrame):
         for path in self.files:
             self.listbox.addItem(self._display_name(path))
         self.listbox.blockSignals(blocked)
-        self.app.set_status(f"Library: {len(self.files)} file(s) in {folder}")
+        self.app.set_status(f"Library: {len(self.files)} file(s) in {folder}", tab=self.app.library_page)
 
     @staticmethod
     def _display_name(path: Path) -> str:
@@ -381,7 +368,7 @@ class LibraryPage(QFrame):
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 0) or 30.0
         self._delay = max(1, int(1000 / min(fps, 120.0)))
         self.info_label.setText(f"{path.name}  •  {fps:.1f} fps")
-        self.app.set_status(f"Playing {path.name}")
+        self.app.set_status(f"Playing {path.name}", tab=self.app.library_page)
         self._draw_next()
 
     def _draw_next(self) -> None:
@@ -390,7 +377,7 @@ class LibraryPage(QFrame):
         if not self._paused:
             ok, frame_bgr = self._cap.read()
             if not ok:
-                self.app.set_status("Playback finished")
+                self.app.set_status("Playback finished", tab=self.app.library_page)
                 return
             rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
             h, w = rgb.shape[:2]

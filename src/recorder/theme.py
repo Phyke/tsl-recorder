@@ -66,6 +66,8 @@ def apply_styles(app: QApplication) -> None:
     # A message box uses the base text size, so it follows the Interface font size.
     message_font = f'font-family: "Segoe UI"; font-size: {_state.font_size}pt;'
     tab_size = 10 * _state.font_size / settings.base_font_size
+    # The tabs in the app header (gui.py _build_chrome): a line under the selected tab, no box.
+    header_tab_size = 8 * _state.font_size / settings.base_font_size
     app.setStyleSheet(
         f"""
         QComboBox {{ background: {FIELD}; color: {INK}; border: 1px solid {BORDER}; padding: 3px 6px; }}
@@ -81,6 +83,9 @@ def apply_styles(app: QApplication) -> None:
             font-family: "Segoe UI Semibold"; font-size: {tab_size:g}pt; }}
         QTabBar::tab:!first {{ border-left: 0; }}
         QTabBar::tab:selected {{ background: {PANEL}; color: {INK}; }}
+        QTabBar#headerTabs::tab {{ background: transparent; color: {MUTED}; border: 0; border-bottom: 3px solid transparent;
+            padding: 8px 18px; font-family: "Segoe UI"; font-size: {header_tab_size:g}pt; }}
+        QTabBar#headerTabs::tab:selected {{ color: {INK}; border-bottom: 3px solid {BLUE}; font-family: "Segoe UI Semibold"; }}
         QGroupBox {{ color: {INK}; }}
         QMessageBox QLabel, QMessageBox QPushButton {{ {message_font} }}
         """
